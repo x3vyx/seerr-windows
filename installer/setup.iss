@@ -34,6 +34,9 @@ WizardStyle=modern
 SetupIconFile=seerr.ico
 UninstallDisplayName=Seerr
 UninstallDisplayIcon={app}\seerr.ico
+; The default appends, so the log would grow by a full file list on every update.
+; [UninstallDelete] removes the whole folder anyway.
+UninstallLogMode=overwrite
 OutputDir=Output
 OutputBaseFilename=Seerr-{#AppVersion}-windows-x64-setup
 Compression=lzma2/ultra64
