@@ -1,0 +1,253 @@
+name: Build
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      seerr_ref:
+        description: "Seerr tag to build (empty = latest Seerr release)"
+        required: false
+        default: ""
+      revision:
+        description: "Packaging revision, to rebuild a Seerr version already released (2 gives v3.5.2-r2)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish a GitHub Release after the tests pass"
+        type: boolean
+        required: false
+        default: true
+      baseline_repo:
+        description: "Repo whose latest release the update test starts from (empty = this one)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # gh release create
+  actions: write    # re-enable this workflow, see the keepalive step
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  INNO_SETUP_VERSION: "7.1.1"
+  INNO_SETUP_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
+
+jobs:
+  # Runs every hour and almost always ends here, so it is kept to a few seconds.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      seerr_ref: ${{ steps.plan.outputs.seerr_ref }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # GitHub disables scheduled workflows after 60 days without repo activity,
+      # and Seerr can go that long without a release. Enabling resets the clock.
+      - name: Keep the schedule alive
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - name: Decide what to build
+        id: plan
+        env:
+          INPUT_REF: ${{ inputs.seerr_ref }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh api repos/seerr-team/seerr/releases/latest --jq .tag_name)
+          fi
+
+          version="${ref#v}"
+          tag="$ref"
+          if [ -n "$INPUT_REVISION" ]; then
+            version="$version-r$INPUT_REVISION"
+            tag="$tag-r$INPUT_REVISION"
+          fi
+
+          build=true
+          publish=true
+          if [ "$EVENT" = "schedule" ]; then
+            released=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq "[.[].tag_name | select(. == \"$ref\" or startswith(\"$ref-r\"))] | length")
+            if [ "$released" != "0" ]; then
+              build=false
+            fi
+          else
+            publish="$INPUT_PUBLISH"
+          fi
+
+          echo "Seerr $ref -> tag $tag (build=$build, publish=$publish)"
+          {
+            echo "build=$build"
+            echo "seerr_ref=$ref"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SEERR_REF: ${{ needs.plan.outputs.seerr_ref }}
+      VERSION: ${{ needs.plan.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clone Seerr ${{ env.SEERR_REF }}
+        run: git clone --depth 1 --branch "$env:SEERR_REF" https://github.com/seerr-team/seerr.git seerr
+
+      # Seerr pins Node in its Dockerfile and ships security fixes by bumping
+      # it, so a version hardcoded here would silently miss them.
+      - name: Read the Node version Seerr ships
+        run: |
+          $match = Select-String -Path seerr\Dockerfile -Pattern '^FROM node:(\d+\.\d+\.\d+)' | Select-Object -First 1
+          if (-not $match) { throw 'Could not find the Node version in the Seerr Dockerfile' }
+          "NODE_VERSION=$($match.Matches[0].Groups[1].Value)" >> $env:GITHUB_ENV
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: seerr/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: seerr/pnpm-lock.yaml
+
+      # Hoisted, so node_modules is plain folders: pnpm's own layout is made of
+      # links, and an installer cannot carry those.
+      - name: Install dependencies
+        working-directory: seerr
+        run: pnpm install --frozen-lockfile --config.node-linker=hoisted
+        env:
+          CYPRESS_INSTALL_BINARY: "0"
+
+      - name: Build Seerr
+        working-directory: seerr
+        run: pnpm build
+        env:
+          # Compiled into the web UI, which compares it to the server's value.
+          COMMIT_TAG: ${{ env.SEERR_REF }}
+
+      - name: Stage the files Seerr runs from
+        run: |
+          node build\stage.mjs seerr stage\app
+          if ($LASTEXITCODE -ne 0) { throw 'Staging failed' }
+          # Without this Seerr reports commitTag "local" and never tells its
+          # admins about updates. Seerr's Dockerfile writes the same file.
+          "{`"commitTag`": `"$env:SEERR_REF`"}" | Out-File stage\app\committag.json -Encoding ascii
+          # The exact runtime that just built and traced the app.
+          Copy-Item (Get-Command node.exe).Source stage\node.exe
+
+      - name: Install Inno Setup ${{ env.INNO_SETUP_VERSION }}
+        run: |
+          $tag = "is-$($env:INNO_SETUP_VERSION -replace '\.', '_')"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_SETUP_VERSION-x64.exe"
+          Invoke-WebRequest $url -OutFile innosetup.exe
+          if ((Get-FileHash innosetup.exe -Algorithm SHA256).Hash -ne $env:INNO_SETUP_SHA256) {
+            throw 'Inno Setup download does not match its checksum'
+          }
+          Start-Process .\innosetup.exe -Wait `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$env:RUNNER_TEMP\innosetup"
+
+      - name: Build the installer
+        run: |
+          & "$env:RUNNER_TEMP\innosetup\ISCC.exe" /Qp "/DAppVersion=$env:VERSION" /DStage=..\stage installer\setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
+          Get-ChildItem installer\Output | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: installer/Output/*.exe
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  # A separate clean runner, so the installer has to work on its own. Nothing
+  # reaches the PCs that auto-update unless the real update path passes here.
+  test:
+    needs: [plan, build]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SEERR_REF: ${{ needs.plan.outputs.seerr_ref }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: new
+
+      # The newest release, as that is what PCs are running. The very first
+      # build has none and updates onto itself instead.
+      - name: Download the release to update from
+        id: baseline
+        env:
+          BASELINE_REPO: ${{ inputs.baseline_repo || github.repository }}
+        run: |
+          $tag = gh api "repos/$env:BASELINE_REPO/releases?per_page=1" --jq '.[0].tag_name // empty'
+          if (-not $tag) { Write-Host 'No earlier release'; exit 0 }
+          Write-Host "Baseline: $env:BASELINE_REPO $tag"
+          gh release download $tag --repo $env:BASELINE_REPO --pattern '*-windows-x64-setup.exe' --dir baseline
+          if ($LASTEXITCODE -ne 0) { throw "Could not download baseline $tag" }
+          "version=$($tag -replace '^v', '')" >> $env:GITHUB_OUTPUT
+
+      - name: Update, rollback, uninstall and fresh install
+        env:
+          BASELINE_VERSION: ${{ steps.baseline.outputs.version }}
+        run: |
+          $arguments = @{ Installer = (Get-Item new\*.exe).FullName; Version = $env:VERSION }
+          if ($env:BASELINE_VERSION) {
+            $arguments.BaselineInstaller = (Get-Item baseline\*.exe).FullName
+            $arguments.BaselineVersion = $env:BASELINE_VERSION
+          }
+          & tests\Test-Install.ps1 @arguments
+
+      - name: Show logs
+        if: failure()
+        run: |
+          $files = 'C:\Program Files\Seerr\updates\update.log', 'C:\Program Files\Seerr\updates\last-install.log',
+            'C:\ProgramData\Seerr\logs\service-stderr.log', 'C:\ProgramData\Seerr\logs\service-stdout.log',
+            'C:\Seerr Data\logs\service-stderr.log', 'C:\Seerr Data\logs\service-stdout.log'
+          foreach ($file in $files) {
+            if (Test-Path $file) { Write-Host "::group::$file"; Get-Content $file -Tail 80; Write-Host '::endgroup::' }
+          }
+
+      # The installer goes up with the release in one step, so the updater
+      # never sees a release without one.
+      - name: Publish the release
+        if: needs.plan.outputs.publish == 'true'
+        run: |
+          gh release create $env:TAG (Get-Item new\*.exe).FullName `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:GITHUB_SHA `
+            --title "Seerr $env:VERSION" `
+            --notes "[Seerr $env:SEERR_REF](https://github.com/seerr-team/seerr/releases/tag/$env:SEERR_REF) for Windows."
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the release' }
